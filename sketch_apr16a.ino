@@ -1,0 +1,4 @@
+/*
+  Arduino entry tab kept for IDE compatibility.
+  Runtime lives in main.ino and companion modules.
+*/
