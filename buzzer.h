@@ -14,15 +14,27 @@ public:
 
   void begin() {
 #if defined(ESP32) && defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
-    ledcAttach(Config::PIEZO_BUZZER_PIN, 2000, Config::BUZZER_RESOLUTION_BITS);
+    ledcAttachChannel(
+        Config::PIEZO_BUZZER_PIN,
+        2000,
+        Config::BUZZER_RESOLUTION_BITS,
+        Config::BUZZER_LEDC_CHANNEL);
+    ledcAttachChannel(
+        Config::PIEZO_BUZZER_RETURN_PIN,
+        2000,
+        Config::BUZZER_RESOLUTION_BITS,
+        Config::BUZZER_LEDC_CHANNEL);
+    ledcOutputInvert(Config::PIEZO_BUZZER_RETURN_PIN, false);
 #elif defined(ESP32)
     ledcSetup(Config::BUZZER_LEDC_CHANNEL, 2000, Config::BUZZER_RESOLUTION_BITS);
     ledcAttachPin(Config::PIEZO_BUZZER_PIN, Config::BUZZER_LEDC_CHANNEL);
 #else
     pinMode(Config::PIEZO_BUZZER_PIN, OUTPUT);
 #endif
+#if !defined(ESP32) || !defined(ESP_ARDUINO_VERSION_MAJOR) || ESP_ARDUINO_VERSION_MAJOR < 3
     pinMode(Config::PIEZO_BUZZER_RETURN_PIN, OUTPUT);
     digitalWrite(Config::PIEZO_BUZZER_RETURN_PIN, LOW);
+#endif
     stop();
   }
 
@@ -38,6 +50,7 @@ public:
   void errorDouble() { playSequence(kError); }
   void cricketTone() { playSequence(kCricket); }
   void autoCloseWarningTone() { playSequence(kAutoCloseWarning); }
+  void retryTripleHigh() { playSequence(kRetryTripleHigh); }
 
   void openTone() { playSequence(kOpen); }
   void closeTone() { playSequence(kClose); }
@@ -105,6 +118,7 @@ private:
   inline static constexpr Note kShellOn[] = {{700, 60, 25}, {700, 60, 25}, {1200, 140, 25}, {0, 0, 0}};
   inline static constexpr Note kShellOff[] = {{1200, 60, 10}, {800, 70, 10}, {500, 140, 20}, {0, 0, 0}};
   inline static constexpr Note kResetPending[] = {{500, 80, 40}, {500, 80, 40}, {500, 80, 100}, {0, 0, 0}};
+  inline static constexpr Note kRetryTripleHigh[] = {{2500, 70, 30}, {2700, 70, 30}, {2900, 90, 70}, {0, 0, 0}};
   inline static constexpr Note kCricket[] = {{2600, 18, 12}, {3200, 14, 55}, {2800, 16, 70}, {0, 0, 0}};
   inline static constexpr Note kAutoCloseWarning[] = {
     {1900, 70, 30}, {2350, 70, 30}, {2050, 70, 30}, {2500, 70, 30},
@@ -162,25 +176,31 @@ private:
   }
 
   void play(uint16_t freq) {
-    digitalWrite(Config::PIEZO_BUZZER_RETURN_PIN, LOW);
 #if defined(ESP32) && defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    // Drive both piezo pins from the same PWM channel and invert the return pin.
+    // That gives the piezo a differential swing instead of single-ended PWM.
     ledcChangeFrequency(Config::PIEZO_BUZZER_PIN, freq, Config::BUZZER_RESOLUTION_BITS);
+    ledcOutputInvert(Config::PIEZO_BUZZER_RETURN_PIN, true);
     ledcWrite(Config::PIEZO_BUZZER_PIN, Config::BUZZER_DUTY);
 #elif defined(ESP32)
+    digitalWrite(Config::PIEZO_BUZZER_RETURN_PIN, LOW);
     ledcWriteTone(Config::BUZZER_LEDC_CHANNEL, freq);
     ledcWrite(Config::BUZZER_LEDC_CHANNEL, Config::BUZZER_DUTY);
 #else
+    digitalWrite(Config::PIEZO_BUZZER_RETURN_PIN, LOW);
     tone(Config::PIEZO_BUZZER_PIN, freq);
 #endif
   }
 
   void toneOff() {
-    digitalWrite(Config::PIEZO_BUZZER_RETURN_PIN, LOW);
 #if defined(ESP32) && defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcOutputInvert(Config::PIEZO_BUZZER_RETURN_PIN, false);
     ledcWrite(Config::PIEZO_BUZZER_PIN, 0);
 #elif defined(ESP32)
+    digitalWrite(Config::PIEZO_BUZZER_RETURN_PIN, LOW);
     ledcWrite(Config::BUZZER_LEDC_CHANNEL, 0);
 #else
+    digitalWrite(Config::PIEZO_BUZZER_RETURN_PIN, LOW);
     noTone(Config::PIEZO_BUZZER_PIN);
 #endif
   }

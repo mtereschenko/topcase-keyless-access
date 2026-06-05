@@ -7,6 +7,12 @@
 
 class Actuator {
 public:
+  enum class LimitPosition {
+    OPEN,
+    CLOSED,
+    SENSOR_ERROR
+  };
+
   explicit Actuator(LockStorage &storage);
 
   void begin();
@@ -16,14 +22,11 @@ public:
 
   bool isBusy() const;
   bool isMoving() const;
-  bool isOpen() const;
+  LimitPosition currentLimitPosition(uint32_t now);
+  bool isOpenConfirmed(uint32_t now);
+  bool isClosedConfirmed(uint32_t now);
 
 private:
-  enum class LimitPosition {
-    OPEN,
-    CLOSED,
-    SENSOR_ERROR
-  };
 
   struct LimitSignalState {
     bool primed = false;
@@ -46,8 +49,6 @@ private:
   void rollbackMove(const __FlashStringHelper *reason, uint32_t runtimeMs, const __FlashStringHelper *detail = nullptr);
   void finishTimedOutMove(uint32_t runtimeMs);
 
-  bool limitOpenedActive(uint32_t now);
-  bool limitClosedActive(uint32_t now);
   void updateStableLimitStates(uint32_t now);
   static void updateLimitSignalState(bool rawLow, LimitSignalState &state, uint32_t now);
   void resetDebounce();
@@ -58,7 +59,6 @@ private:
   void logLimitState(const __FlashStringHelper *prefix, bool closed, bool opened, LimitPosition position) const;
   void logCurrentLimitState(const __FlashStringHelper *prefix, uint32_t now);
   void pollLimitStateLogging(uint32_t now);
-  void refreshStateBeforeMotorInteraction(uint32_t now);
   void updateMotorRamp(uint32_t now);
   void applyMotorDuty(uint8_t duty);
   static uint8_t dutyForElapsed(uint32_t elapsedMs);
@@ -73,6 +73,8 @@ private:
   bool _moveStartedOpen = true;
   bool _targetOpen = false;
   uint32_t _startedMs = 0;
+  bool _targetLimitTracking = false;
+  uint32_t _targetLimitActiveSinceMs = 0;
   LimitSignalState _openLimit;
   LimitSignalState _closedLimit;
   bool _limitLogPrimed = false;

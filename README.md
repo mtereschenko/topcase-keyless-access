@@ -26,11 +26,11 @@ It currently does a few very specific things:
 
 - reads a noisy analog press sensor;
 - interprets multi-tap input;
-- decides whether opening is allowed from BLE authorization / proximity;
 - drives a motor with `OPEN` and `CLOSED` limit switches;
 - stores the last confirmed lock state in flash;
-- supports shell mode, pairing mode, and OTA updates;
-- auto-closes the case if authorization disappears for long enough.
+- supports shell mode and OTA updates;
+- keeps a simple BLE link-status signal for presence / diagnostics;
+- auto-closes the case if the BLE link disappears for long enough.
 
 If that sounds weirdly specific, that is because it is.
 
@@ -63,7 +63,6 @@ So this repository is my attempt to give the top case the same basic convenience
 
 ### Core behavior
 
-- BLE-based authorization using a bonded phone
 - Motorized open / close actuator
 - Transactional movement handling:
   - start move
@@ -71,6 +70,7 @@ So this repository is my attempt to give the top case the same basic convenience
   - commit only confirmed state
   - roll back on timeout
 - Stable limit-switch interpretation with debounce
+- BLE presence advertising and connection tracking
 - Non-blocking buzzer feedback
 - Persistent lock state and shell-mode state
 - OTA update mode through a local Wi-Fi access point
@@ -82,10 +82,10 @@ The UI is intentionally simple and slightly ridiculous: one sensor, counted taps
 
 | Taps | Action |
 |---:|---|
-| 1 | Request open |
+| 1 | Open |
 | 2 | Request close |
 | 3 | Enter shell mode |
-| 4 | Start BLE pairing |
+| 4 | Unused (error tone) |
 | 5 | Error tone |
 | 6-9 | Emergency open |
 | 10-20 | Open OTA window |
@@ -175,7 +175,7 @@ There is also a small helper script in this repo:
 | `main.ino` | top-level wiring, button sensor, OTA service, setup/loop |
 | `router.cpp` / `router.h` | main state machine and tap-command routing |
 | `actuator.cpp` / `actuator.h` | motor control, limit-switch logic, movement transaction |
-| `authorizer.h` | BLE HID device, bonding, RSSI-based authorization |
+| `authorizer.h` | BLE presence service lifecycle and connection tracking |
 | `buzzer.h` | non-blocking tones and melodies |
 | `storage.h` | persistent state in `Preferences` |
 | `config.h` | pin mapping and timing thresholds |
@@ -188,11 +188,10 @@ There is also a small helper script in this repo:
 
 Before you build or flash this, replace the placeholder credentials first:
 
-- `LOCK_BLE_PAIRING_PASSKEY` in [`config.h`](config.h)
 - `LOCK_OTA_AP_PASSWORD` in [`config.h`](config.h)
 - if you use [`update.sh`](update.sh), also set `OTA_PUSH_PASSWORD` or replace its placeholder
 
-I intentionally removed the real BLE pairing PIN and Wi-Fi password from the repo.
+I intentionally removed the real Wi-Fi credentials from the repo.
 
 This project is currently being worked on as an Arduino-style firmware, not as a polished library package.
 
@@ -219,7 +218,7 @@ That document describes the current code behavior more formally:
 - states;
 - entities;
 - OTA lifecycle;
-- authorization model;
+- BLE presence model;
 - user stories;
 - current constraints.
 

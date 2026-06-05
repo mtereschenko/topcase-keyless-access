@@ -21,16 +21,12 @@ public:
     return writeBoolIfChanged("shell", value);
   }
 
-  bool loadLastBondedPeer(String &value) {
-    return readString("peer", value);
+  bool loadPendingClose(bool &value) {
+    return readBool("pclose", value);
   }
 
-  bool saveLastBondedPeer(const String &value) {
-    return writeStringIfChanged("peer", value);
-  }
-
-  bool clearPairingState() {
-    return removeKey("peer");
+  bool savePendingClose(bool value) {
+    return writeBoolIfChanged("pclose", value);
   }
 
 private:
@@ -66,51 +62,5 @@ private:
     const size_t written = prefs.putBool(key, value);
     prefs.end();
     return written == sizeof(uint8_t);
-  }
-
-  bool readString(const char *key, String &value) {
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, true)) {
-      return false;
-    }
-
-    if (!prefs.isKey(key)) {
-      prefs.end();
-      return false;
-    }
-
-    value = prefs.getString(key, "");
-    prefs.end();
-    return true;
-  }
-
-  bool writeStringIfChanged(const char *key, const String &value) {
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, false)) {
-      return false;
-    }
-
-    if (prefs.isKey(key) && prefs.getString(key, "") == value) {
-      prefs.end();
-      return true;
-    }
-
-    const size_t written = prefs.putString(key, value);
-    prefs.end();
-    return written == value.length();
-  }
-
-  bool removeKey(const char *key) {
-    Preferences prefs;
-    if (!prefs.begin(kNamespace, false)) {
-      return false;
-    }
-
-    bool ok = true;
-    if (prefs.isKey(key)) {
-      ok = prefs.remove(key);
-    }
-    prefs.end();
-    return ok;
   }
 };

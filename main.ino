@@ -440,6 +440,8 @@ public:
       return;
     }
 
+    updateUnlock(now);
+
     const uint8_t stationCount = WiFi.softAPgetStationNum();
     if (stationCount > 0 && _lastStationCount == 0) {
       Serial.println(F("OTA client connected. Timeout paused."));
@@ -483,23 +485,21 @@ public:
     }
 
     _router.setOtaMode(true);
+    resetUnlockSequence();
 
-    if (!_actuator.open(now)) {
-      _router.setOtaMode(false);
-      Serial.println(F("OTA request failed: cannot open lock."));
-      return false;
-    }
+    const bool lockAlreadyOpen = _actuator.isOpenConfirmed(now);
+    _unlockPending = !lockAlreadyOpen;
 
     _authorizer.suspendForOta(now);
     _pendingStart = true;
-    _startPhase = StartPhase::WAIT_UNLOCK_AND_BLE;
+    _startPhase = StartPhase::WAIT_BLE_OFF;
     _phaseStartedMs = now;
     _cancelArmMs = now + Config::OTA_CANCEL_GUARD_MS;
 
-    if (_actuator.isBusy()) {
-      Serial.println(F("OTA pending: opening lock before OTA."));
+    if (lockAlreadyOpen) {
+      Serial.println(F("OTA pending: lock already open, waiting for BLE shutdown."));
     } else {
-      Serial.println(F("OTA pending: waiting for BLE shutdown."));
+      Serial.println(F("OTA pending: starting WiFi before lock open."));
     }
     return true;
   }
@@ -547,36 +547,97 @@ public:
 private:
   enum class StartPhase {
     NONE,
-    WAIT_UNLOCK_AND_BLE,
+    WAIT_BLE_OFF,
     WAIT_WIFI_OFF
   };
 
   static constexpr const char *kAuthRealm = "Ducati OTA";
 
+  void resetUnlockSequence() {
+    _unlockAttemptCount = 0;
+    _unlockRetryAtMs = 0;
+  }
+
+  bool startUnlockAttempt(uint32_t now) {
+    if (_unlockAttemptCount >= Config::MOVE_MAX_ATTEMPTS) {
+      return false;
+    }
+
+    _unlockRetryAtMs = 0;
+    _unlockAttemptCount++;
+    Serial.print(F("OTA unlock attempt "));
+    Serial.print(_unlockAttemptCount);
+    Serial.print(F("/"));
+    Serial.println(Config::MOVE_MAX_ATTEMPTS);
+    return _actuator.open(now);
+  }
+
+  void cancelPendingStart(const __FlashStringHelper *reason) {
+    _pendingStart = false;
+    _startPhase = StartPhase::NONE;
+    _unlockPending = false;
+    resetUnlockSequence();
+    _authorizer.resumeAfterOta();
+    _router.setOtaMode(false);
+    Serial.println(reason);
+  }
+
+  void finishUnlockFailure(const __FlashStringHelper *reason) {
+    _unlockPending = false;
+    resetUnlockSequence();
+    _buzzer.errorDouble();
+    Serial.println(reason);
+  }
+
+  void updateUnlock(uint32_t now) {
+    if (!_unlockPending) {
+      return;
+    }
+
+    if (_actuator.isBusy()) {
+      return;
+    }
+
+    if (_actuator.isOpenConfirmed(now)) {
+      _unlockPending = false;
+      resetUnlockSequence();
+      Serial.println(F("OTA unlock complete."));
+      return;
+    }
+
+    if (_unlockAttemptCount >= Config::MOVE_MAX_ATTEMPTS) {
+      finishUnlockFailure(F("OTA unlock failed; AP remains active."));
+      return;
+    }
+
+    if (_unlockRetryAtMs == 0) {
+      _unlockRetryAtMs = now + Config::MOVE_RETRY_DELAY_MS;
+      Serial.print(F("OTA unlock retry scheduled in "));
+      Serial.print(Config::MOVE_RETRY_DELAY_MS);
+      Serial.println(F(" ms"));
+      _buzzer.retryTripleHigh();
+      return;
+    }
+
+    if (now < _unlockRetryAtMs) {
+      return;
+    }
+
+    if (!startUnlockAttempt(now)) {
+      finishUnlockFailure(F("OTA unlock retry failed to start; AP remains active."));
+      return;
+    }
+  }
+
   void advanceStart(uint32_t now) {
     switch (_startPhase) {
-      case StartPhase::WAIT_UNLOCK_AND_BLE:
-        if (_actuator.isBusy()) {
-          return;
-        }
-
-        if (!_actuator.isOpen()) {
-          _pendingStart = false;
-          _authorizer.resumeAfterOta();
-          _router.setOtaMode(false);
-          Serial.println(F("OTA cancelled: lock failed to open."));
-          return;
-        }
-
+      case StartPhase::WAIT_BLE_OFF:
         if (!_authorizer.isReadyForOta(now)) {
           return;
         }
 
         if (!_authorizer.stopBleStackForOta()) {
-          _pendingStart = false;
-          _authorizer.resumeAfterOta();
-          _router.setOtaMode(false);
-          Serial.println(F("OTA AP start blocked: BLE stack deinit failed."));
+          cancelPendingStart(F("OTA AP start blocked: BLE stack deinit failed."));
           return;
         }
 
@@ -589,14 +650,25 @@ private:
         break;
 
       case StartPhase::WAIT_WIFI_OFF:
-        if (now - _phaseStartedMs < 500) {
+        if (now - _phaseStartedMs < Config::OTA_BLE_SETTLE_MS) {
           return;
         }
 
         _pendingStart = false;
         _startPhase = StartPhase::NONE;
         if (!startWindow(now)) {
-          Serial.println(F("OTA start failed after unlock."));
+          _unlockPending = false;
+          resetUnlockSequence();
+          Serial.println(F("OTA start failed after AP prep."));
+          return;
+        }
+
+        if (_unlockPending) {
+          if (!startUnlockAttempt(now)) {
+            finishUnlockFailure(F("OTA unlock failed to start after AP launch."));
+          } else {
+            Serial.println(F("OTA unlock started after AP launch."));
+          }
         }
         break;
 
@@ -976,29 +1048,50 @@ private:
   }
 
   bool startWindow(uint32_t now) {
-    if (Config::OTA_AP_PASSWORD[0] != '\0') {
+    bool openAp = Config::OTA_AP_PASSWORD[0] == '\0';
+    if (!openAp) {
       const size_t length = strlen(Config::OTA_AP_PASSWORD);
       if (length < 8 || length > 63) {
-        _authorizer.resumeAfterOta();
-        _router.setOtaMode(false);
-        return false;
+        Serial.print(F("OTA AP password length invalid for WPA2 ("));
+        Serial.print(length);
+        Serial.println(F("). Starting OPEN AP; OTA web auth remains enabled."));
+        openAp = true;
       }
     }
 
-    const bool started = Config::OTA_AP_PASSWORD[0] == '\0'
-      ? WiFi.softAP(Config::OTA_SSID, nullptr, Config::OTA_AP_CHANNEL, 0, Config::OTA_AP_MAX_CONNECTIONS)
-      : WiFi.softAP(Config::OTA_SSID, Config::OTA_AP_PASSWORD, Config::OTA_AP_CHANNEL, 0, Config::OTA_AP_MAX_CONNECTIONS);
+    WiFi.persistent(false);
+    WiFi.setSleep(false);
+    bool started = false;
+
+    for (uint8_t attempt = 1; attempt <= 3 && !started; ++attempt) {
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_OFF);
+      delay(120);
+      WiFi.mode(WIFI_AP);
+      delay(250);
+
+      Serial.print(F("OTA AP start attempt "));
+      Serial.println(attempt);
+
+      started = openAp
+        ? WiFi.softAP(Config::OTA_SSID, nullptr, Config::OTA_AP_CHANNEL, 0, Config::OTA_AP_MAX_CONNECTIONS)
+        : WiFi.softAP(Config::OTA_SSID, Config::OTA_AP_PASSWORD, Config::OTA_AP_CHANNEL, 0, Config::OTA_AP_MAX_CONNECTIONS);
+
+      if (!started) {
+        Serial.println(F("OTA AP start attempt failed."));
+      }
+    }
 
     if (!started) {
+      logApDebug(F("start failed"));
       WiFi.mode(WIFI_OFF);
       _authorizer.resumeAfterOta();
       _router.setOtaMode(false);
       return false;
     }
 
-    WiFi.setSleep(false);
-
 #if defined(ESP32)
+    esp_wifi_set_ps(WIFI_PS_NONE);
     esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
     esp_wifi_set_max_tx_power(Config::OTA_AP_TX_POWER);
 #endif
@@ -1033,6 +1126,7 @@ private:
     resetUploadState();
     _active = false;
     _pendingStart = false;
+    _unlockPending = false;
     _startPhase = StartPhase::NONE;
     _rebootScheduled = false;
     _rebootAtMs = 0;
@@ -1040,6 +1134,7 @@ private:
     _lastApDebugMs = 0;
     _deadlineMs = 0;
     _cancelArmMs = 0;
+    resetUnlockSequence();
 
     Serial.print(F("OTA stopped: "));
     Serial.println(reason);
@@ -1053,12 +1148,8 @@ private:
 
   void cancelWindow() {
     if (_pendingStart) {
-      _pendingStart = false;
-      _startPhase = StartPhase::NONE;
-      _authorizer.resumeAfterOta();
-      _router.setOtaMode(false);
+      cancelPendingStart(F("OTA cancelled before AP start."));
       _cancelArmMs = 0;
-      Serial.println(F("OTA cancelled before AP start."));
       return;
     }
 
@@ -1083,6 +1174,7 @@ private:
   bool _active = false;
   bool _awaitingValidation = false;
   bool _pendingStart = false;
+  bool _unlockPending = false;
   bool _cancelCollecting = false;
   bool _webConfigured = false;
   bool _webReady = false;
@@ -1094,6 +1186,7 @@ private:
   uint8_t _uploadProgressBucket = 0xFF;
   uint8_t _lastStationCount = 0;
   uint8_t _cancelPressCount = 0;
+  uint8_t _unlockAttemptCount = 0;
   uint32_t _bootMs = 0;
   uint32_t _deadlineMs = 0;
   uint32_t _lastApDebugMs = 0;
@@ -1102,6 +1195,7 @@ private:
   uint32_t _cancelDeadlineMs = 0;
   uint32_t _rebootAtMs = 0;
   uint32_t _phaseStartedMs = 0;
+  uint32_t _unlockRetryAtMs = 0;
   size_t _uploadBytesReceived = 0;
   String _uploadMessage;
 };
@@ -1109,7 +1203,7 @@ private:
 LockStorage storage;
 ButtonSensor buttonSensor;
 Buzzer buzzer;
-Authorizer authorizer(storage);
+Authorizer authorizer;
 Actuator actuator(storage);
 Router router(authorizer, actuator, buzzer, storage);
 OtaService otaService(router, actuator, authorizer, buzzer);

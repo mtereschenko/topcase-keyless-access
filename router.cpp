@@ -5,10 +5,15 @@ Router::Router(Authorizer &authorizer, Actuator &actuator, Buzzer &buzzer, LockS
 
 void Router::begin(uint32_t now) {
   _state = State::BOOT;
-  _stateStartedMs = now;
-  _lastAuthorized = _authorizer.isAuthorized();
-  _lastObservedAuthorized = _lastAuthorized;
-  _lastObservedConnected = _authorizer.isConnected();
+  _lastConnected = _authorizer.isConnected();
+  _lastObservedConnected = _lastConnected;
+  _pendingClose = false;
+  _pendingCloseNextAttemptMs = 0;
+  resetMoveSequence();
+
+  if (restorePendingClose(now)) {
+    return;
+  }
 
   _shellPersisted = loadShellPersisted();
   if (_shellPersisted) {
@@ -27,34 +32,28 @@ void Router::update(uint32_t now) {
   }
 
   switch (_state) {
-    case State::PAIRING_MODE:
-      updatePairingMode(now);
-      break;
-
     case State::MOTOR_OPENING:
     case State::MOTOR_CLOSING:
       updateMotorState(now);
-      break;
-
-    case State::BUSY:
-      updateBusy(now);
       break;
 
     default:
       break;
   }
 
+  updateMoveRetry(now);
+  updatePendingCloseRetry(now);
   maybeStartAutoClose(now);
   updateAutoCloseTimer(now);
   processIdleOpenWatchdog(now);
-  syncAuthorizationSnapshot();
+  syncConnectionSnapshot();
   logStatus(now);
 }
 
 void Router::handlePress(uint32_t now) {
   touchIdleOpenTimer(now, F("tap"));
 
-  if (_state == State::BUSY || _state == State::MOTOR_OPENING || _state == State::MOTOR_CLOSING || _state == State::OTA_MODE) {
+  if (_state == State::MOTOR_OPENING || _state == State::MOTOR_CLOSING || _state == State::OTA_MODE) {
     return;
   }
 
@@ -93,7 +92,6 @@ void Router::setOtaMode(bool active) {
 
   if (active) {
     _state = State::OTA_MODE;
-    _stateStartedMs = now;
     return;
   }
 
@@ -108,11 +106,6 @@ void Router::finalizePresses(uint32_t now) {
 
   _collecting = false;
   _pressCount = 0;
-
-  if (context == State::PAIRING_MODE) {
-    evaluatePairingCommand(count, now);
-    return;
-  }
 
   if (context == State::SHELL_MODE) {
     evaluateShellCommand(count, now);
@@ -139,14 +132,9 @@ void Router::evaluateNormalCommand(uint8_t count, uint32_t now) {
     return;
   }
 
-  if (count == 5) {
+  if (count == 5 || count == 4) {
     _buzzer.errorDouble();
     enterIdle(now);
-    return;
-  }
-
-  if (count == 4) {
-    requestPairing(now);
     return;
   }
 
@@ -189,38 +177,19 @@ void Router::evaluateShellCommand(uint8_t count, uint32_t now) {
 
   _buzzer.errorDouble();
   _state = State::SHELL_MODE;
-  _stateStartedMs = now;
-}
-
-void Router::evaluatePairingCommand(uint8_t count, uint32_t now) {
-  if (count >= 2) {
-    _authorizer.stopPairing();
-    touchIdleOpenTimer(now, F("exit pairing"));
-    _buzzer.longBeep();
-    enterIdle(now);
-    return;
-  }
-
-  _buzzer.errorDouble();
-  _state = State::PAIRING_MODE;
 }
 
 void Router::requestOpen(uint32_t now) {
   touchIdleOpenTimer(now, F("open request"));
-
-  if (_authorizer.isAuthorized()) {
-    startOpen(now);
-    return;
-  }
-
-  _state = State::BUSY;
-  _busyReason = BusyReason::WAIT_AUTH_OPEN;
-  _busyStartedMs = now;
+  clearPendingClose(F("manual open request"));
+  resetMoveSequence();
+  startOpen(now);
 }
 
 void Router::requestClose(uint32_t now, bool playTone) {
   touchIdleOpenTimer(now, F("close request"));
   _afterCloseAction = AfterCloseAction::NONE;
+  resetMoveSequence();
   startClose(now, playTone);
 }
 
@@ -228,18 +197,15 @@ void Router::requestShellMode(uint32_t now) {
   touchIdleOpenTimer(now, F("shell on"));
   setShellPersisted(true);
   _shellEntryPlayTone = true;
+  resetMoveSequence();
 
-  if (_actuator.isOpen()) {
+  if (_actuator.isOpenConfirmed(now)) {
     _afterCloseAction = AfterCloseAction::ENTER_SHELL;
-    startClose(now);
+    startClose(now, false);
     return;
   }
 
   enterShellMode(now);
-}
-
-void Router::requestPairing(uint32_t now) {
-  enterPairingMode(now);
 }
 
 void Router::requestOtaWindow(uint32_t now) {
@@ -247,6 +213,8 @@ void Router::requestOtaWindow(uint32_t now) {
   _autoClosePaused = false;
   _autoCloseWarned = false;
   _lastAutoCloseCricketMs = 0;
+  clearPendingClose(F("ota request"));
+  resetMoveSequence();
 
   if (_otaRequestHandler != nullptr && _otaRequestHandler(now)) {
     _buzzer.sequence(3);
@@ -261,12 +229,144 @@ void Router::requestOtaWindow(uint32_t now) {
 
 void Router::emergencyOpen(uint32_t now) {
   touchIdleOpenTimer(now, F("emergency open"));
+  clearPendingClose(F("emergency open"));
+  resetMoveSequence();
   _afterCloseAction = AfterCloseAction::NONE;
   startOpen(now);
 }
 
+void Router::resetMoveSequence() {
+  _moveSequenceActive = false;
+  _moveTargetOpen = true;
+  _moveSuccessTone = true;
+  _moveRetryAtMs = 0;
+  _moveAttemptCount = 0;
+}
+
+bool Router::launchMoveAttempt(uint32_t now) {
+  if (!_moveSequenceActive || _moveAttemptCount >= Config::MOVE_MAX_ATTEMPTS) {
+    return false;
+  }
+
+  _moveRetryAtMs = 0;
+  _moveAttemptCount++;
+  Serial.print(F("MOVE_ATTEMPT "));
+  Serial.print(_moveAttemptCount);
+  Serial.print(F("/"));
+  Serial.print(Config::MOVE_MAX_ATTEMPTS);
+  Serial.print(F(": "));
+  Serial.println(_moveTargetOpen ? F("OPEN") : F("CLOSE"));
+
+  const bool started = _moveTargetOpen ? _actuator.open(now) : _actuator.close(now);
+  if (!started) {
+    Serial.println(F("Move attempt failed to start."));
+    return false;
+  }
+
+  _state = _moveTargetOpen ? State::MOTOR_OPENING : State::MOTOR_CLOSING;
+  return true;
+}
+
+void Router::scheduleMoveRetry(uint32_t now, const __FlashStringHelper *reason) {
+  _moveRetryAtMs = now + Config::MOVE_RETRY_DELAY_MS;
+  Serial.print(F("MOVE_RETRY_SCHEDULED in "));
+  Serial.print(Config::MOVE_RETRY_DELAY_MS);
+  Serial.print(F(" ms"));
+  if (reason != nullptr) {
+    Serial.print(F(": "));
+    Serial.println(reason);
+  } else {
+    Serial.println();
+  }
+  _buzzer.retryTripleHigh();
+}
+
+void Router::updateMoveRetry(uint32_t now) {
+  if (!_moveSequenceActive || _moveRetryAtMs == 0) {
+    return;
+  }
+
+  if (_state != State::IDLE || _actuator.isBusy()) {
+    return;
+  }
+
+  const bool targetConfirmed = _moveTargetOpen ? _actuator.isOpenConfirmed(now) : _actuator.isClosedConfirmed(now);
+  if (targetConfirmed) {
+    finishMoveSequenceSuccess(now);
+    return;
+  }
+
+  if (now < _moveRetryAtMs) {
+    return;
+  }
+
+  Serial.println(F("MOVE_RETRY"));
+  if (!launchMoveAttempt(now)) {
+    finishMoveSequenceFailure(now);
+  }
+}
+
+void Router::finishMoveSequenceSuccess(uint32_t now) {
+  if (!_moveSequenceActive) {
+    enterIdle(now);
+    return;
+  }
+
+  const bool targetOpen = _moveTargetOpen;
+  const bool playSuccessTone = _moveSuccessTone;
+  const bool enterShellAfterClose = !targetOpen && _afterCloseAction == AfterCloseAction::ENTER_SHELL;
+
+  if (!targetOpen && _pendingClose) {
+    clearPendingClose(F("closed limit confirmed"));
+  }
+
+  resetMoveSequence();
+
+  if (playSuccessTone) {
+    if (targetOpen) {
+      _buzzer.openTone();
+    } else {
+      _buzzer.closeTone();
+    }
+  }
+
+  if (enterShellAfterClose) {
+    enterShellMode(now, _shellEntryPlayTone);
+    return;
+  }
+
+  enterIdle(now);
+}
+
+void Router::finishMoveSequenceFailure(uint32_t now) {
+  if (!_moveSequenceActive) {
+    enterIdle(now);
+    return;
+  }
+
+  const bool targetOpen = _moveTargetOpen;
+  Serial.print(F("MOVE_FAILED after "));
+  Serial.print(_moveAttemptCount);
+  Serial.println(F(" attempts"));
+
+  if (!targetOpen && _pendingClose) {
+    schedulePendingCloseRetry(now, F("3-attempt close sequence failed"));
+  }
+
+  resetMoveSequence();
+  _buzzer.errorDouble();
+  enterIdle(now);
+}
+
 void Router::startOpen(uint32_t now, bool playTone) {
-  if (!_actuator.open(now)) {
+  clearPendingClose(F("open motion"));
+  resetMoveSequence();
+  _moveSequenceActive = true;
+  _moveTargetOpen = true;
+  _moveSuccessTone = playTone;
+
+  if (!launchMoveAttempt(now)) {
+    resetMoveSequence();
     _buzzer.errorDouble();
     enterIdle(now);
     return;
@@ -275,21 +375,16 @@ void Router::startOpen(uint32_t now, bool playTone) {
   _autoCloseArmed = false;
   _autoCloseWarned = false;
   _lastAutoCloseCricketMs = 0;
-  if (playTone) {
-    _buzzer.openTone();
-  }
-
-  if (!_actuator.isBusy()) {
-    enterIdle(now);
-    return;
-  }
-
-  _state = State::MOTOR_OPENING;
-  _stateStartedMs = now;
 }
 
 void Router::startClose(uint32_t now, bool playTone) {
-  if (!_actuator.close(now)) {
+  resetMoveSequence();
+  _moveSequenceActive = true;
+  _moveTargetOpen = false;
+  _moveSuccessTone = playTone;
+
+  if (!launchMoveAttempt(now)) {
+    resetMoveSequence();
     _buzzer.errorDouble();
     enterIdle(now);
     return;
@@ -298,21 +393,6 @@ void Router::startClose(uint32_t now, bool playTone) {
   _autoCloseArmed = false;
   _autoCloseWarned = false;
   _lastAutoCloseCricketMs = 0;
-  if (playTone) {
-    _buzzer.closeTone();
-  }
-
-  if (!_actuator.isBusy()) {
-    if (_afterCloseAction == AfterCloseAction::ENTER_SHELL) {
-      enterShellMode(now, _shellEntryPlayTone);
-      return;
-    }
-    enterIdle(now);
-    return;
-  }
-
-  _state = State::MOTOR_CLOSING;
-  _stateStartedMs = now;
 }
 
 void Router::updateMotorState(uint32_t now) {
@@ -322,36 +402,148 @@ void Router::updateMotorState(uint32_t now) {
 
   touchIdleOpenTimer(now, F("motor stop"));
 
-  if (_state == State::MOTOR_CLOSING && _afterCloseAction == AfterCloseAction::ENTER_SHELL) {
-    enterShellMode(now, _shellEntryPlayTone);
+  if (_moveSequenceActive) {
+    const bool targetConfirmed = _moveTargetOpen ? _actuator.isOpenConfirmed(now) : _actuator.isClosedConfirmed(now);
+    if (targetConfirmed) {
+      finishMoveSequenceSuccess(now);
+      return;
+    }
+
+    if (_moveAttemptCount < Config::MOVE_MAX_ATTEMPTS) {
+      scheduleMoveRetry(now, F("target limit not confirmed"));
+      enterIdle(now);
+      return;
+    }
+
+    finishMoveSequenceFailure(now);
     return;
   }
 
   enterIdle(now);
 }
 
-void Router::updateBusy(uint32_t now) {
-  if (_busyReason != BusyReason::WAIT_AUTH_OPEN) {
-    enterIdle(now);
+bool Router::restorePendingClose(uint32_t now) {
+  bool pendingClose = false;
+  if (!_storage.loadPendingClose(pendingClose) || !pendingClose) {
+    return false;
+  }
+
+  resetMoveSequence();
+  _pendingClose = true;
+  Serial.println(F("Pending close restored from flash."));
+
+  if (_actuator.isClosedConfirmed(now)) {
+    clearPendingClose(F("already closed on boot"));
+    return false;
+  }
+
+  _pendingCloseNextAttemptMs = now;
+  startClose(now, false);
+  return true;
+}
+
+void Router::armPendingClose(uint32_t now,
+                             const __FlashStringHelper *reason,
+                             bool playTone,
+                             bool startNow) {
+  _autoCloseArmed = false;
+  _autoClosePaused = false;
+  _autoCloseWarned = false;
+  _lastAutoCloseCricketMs = 0;
+
+  if (!_pendingClose) {
+    _pendingClose = true;
+    if (!_storage.savePendingClose(true)) {
+      Serial.println(F("Pending close persist failed."));
+    }
+  }
+
+  if (_actuator.isClosedConfirmed(now)) {
+    clearPendingClose(F("already closed"));
     return;
   }
 
-  if (_authorizer.isAuthorized()) {
-    startOpen(now);
+  Serial.print(F("Pending close armed"));
+  if (reason != nullptr) {
+    Serial.print(F(": "));
+    Serial.println(reason);
+  } else {
+    Serial.println();
+  }
+
+  _pendingCloseNextAttemptMs = startNow ? now : now + Config::PENDING_CLOSE_RETRY_MS;
+  if (startNow) {
+    startClose(now, playTone);
+  }
+}
+
+void Router::clearPendingClose(const __FlashStringHelper *reason) {
+  if (!_pendingClose) {
     return;
   }
 
-  if (now - _busyStartedMs >= Config::AUTH_WAIT_TIMEOUT_MS) {
-    Serial.println(F("AUTH_WAIT_TIMEOUT_CLOSE"));
-    requestClose(now);
+  _pendingClose = false;
+  _pendingCloseNextAttemptMs = 0;
+  if (!_storage.savePendingClose(false)) {
+    Serial.println(F("Pending close clear failed."));
   }
+
+  Serial.print(F("Pending close cleared"));
+  if (reason != nullptr) {
+    Serial.print(F(": "));
+    Serial.println(reason);
+  } else {
+    Serial.println();
+  }
+}
+
+void Router::schedulePendingCloseRetry(uint32_t now, const __FlashStringHelper *reason) {
+  if (!_pendingClose) {
+    return;
+  }
+
+  _pendingCloseNextAttemptMs = now + Config::PENDING_CLOSE_RETRY_MS;
+  Serial.print(F("Pending close retry scheduled in "));
+  Serial.print(Config::PENDING_CLOSE_RETRY_MS);
+  Serial.print(F(" ms"));
+  if (reason != nullptr) {
+    Serial.print(F(": "));
+    Serial.println(reason);
+  } else {
+    Serial.println();
+  }
+}
+
+void Router::updatePendingCloseRetry(uint32_t now) {
+  if (!_pendingClose) {
+    return;
+  }
+
+  if (_moveSequenceActive && !_moveTargetOpen) {
+    return;
+  }
+
+  if (_state != State::IDLE || _actuator.isBusy()) {
+    return;
+  }
+
+  if (_actuator.isClosedConfirmed(now)) {
+    clearPendingClose(F("closed while waiting"));
+    return;
+  }
+
+  if (now < _pendingCloseNextAttemptMs) {
+    return;
+  }
+
+  Serial.println(F("Pending close retry attempt."));
+  startClose(now, false);
 }
 
 void Router::enterShellMode(uint32_t now, bool playTone) {
   setShellPersisted(true);
   _afterCloseAction = AfterCloseAction::NONE;
   _state = State::SHELL_MODE;
-  _stateStartedMs = now;
   if (playTone) {
     _buzzer.armedTone();
   }
@@ -367,7 +559,7 @@ void Router::exitShellMode(uint32_t now) {
 }
 
 void Router::restoreShellMode(uint32_t now) {
-  if (_actuator.isOpen()) {
+  if (_actuator.isOpenConfirmed(now)) {
     _shellEntryPlayTone = false;
     _afterCloseAction = AfterCloseAction::ENTER_SHELL;
     startClose(now, false);
@@ -377,96 +569,41 @@ void Router::restoreShellMode(uint32_t now) {
   enterShellMode(now, false);
 }
 
-void Router::enterPairingMode(uint32_t now) {
-  touchIdleOpenTimer(now, F("enter pairing"));
-
-  if (!_authorizer.startPairing()) {
-    _buzzer.errorDouble();
-    enterIdle(now);
-    return;
-  }
-
-  _autoCloseArmed = false;
-  _autoCloseWarned = false;
-  _lastAutoCloseCricketMs = 0;
-  _pairingStartedMs = now;
-  _lastPairingSignalMs = now;
-  _state = State::PAIRING_MODE;
-  _stateStartedMs = now;
-  _buzzer.sequence(3);
-  Serial.println(F("PAIRING_START"));
-}
-
-void Router::updatePairingMode(uint32_t now) {
-  if (now - _pairingStartedMs >= Config::PAIRING_TIMEOUT_MS) {
-    timeoutPairing(now);
-    return;
-  }
-
-  if (_authorizer.isConnected() && _authorizer.isBonded()) {
-    finishPairingSuccess(now);
-    return;
-  }
-
-  signalPairingHeartbeat(now);
-}
-
-void Router::finishPairingSuccess(uint32_t now) {
-  _authorizer.stopPairing();
-  touchIdleOpenTimer(now, F("pairing success"));
-  _buzzer.sequence(2);
-  Serial.println(F("PAIRING_OK"));
-  enterIdle(now);
-}
-
-void Router::timeoutPairing(uint32_t now) {
-  _authorizer.stopPairing();
-  touchIdleOpenTimer(now, F("pairing timeout"));
-  _buzzer.errorDouble();
-  Serial.println(F("PAIRING_TIMEOUT"));
-  enterIdle(now);
-}
-
-void Router::signalPairingHeartbeat(uint32_t now) {
-  if (now - _lastPairingSignalMs < Config::PAIRING_SIGNAL_MS) {
-    return;
-  }
-
-  _lastPairingSignalMs = now;
-  _buzzer.sequence(1);
-}
-
 void Router::enterIdle(uint32_t now) {
   _state = State::IDLE;
-  _stateStartedMs = now;
-  _busyReason = BusyReason::NONE;
-  _afterCloseAction = AfterCloseAction::NONE;
+  if (!_moveSequenceActive) {
+    _afterCloseAction = AfterCloseAction::NONE;
+  }
   _collecting = false;
 
-  if (isIdleOpenWatchdogEligible()) {
+  if (isIdleOpenWatchdogEligible(now)) {
     touchIdleOpenTimer(now, F("open idle"));
   }
 }
 
 void Router::maybeStartAutoClose(uint32_t now) {
-  const bool authorized = _authorizer.isAuthorized();
-
-  if (_state != State::IDLE) {
-    _lastAuthorized = authorized;
+  if (_moveSequenceActive) {
+    _lastConnected = _authorizer.isConnected();
     return;
   }
 
-  if (_actuator.isOpen() && _lastAuthorized && !authorized && !_autoCloseArmed) {
+  const bool connected = _authorizer.isConnected();
+
+  if (_state != State::IDLE) {
+    _lastConnected = connected;
+    return;
+  }
+
+  if (_actuator.isOpenConfirmed(now) && _lastConnected && !connected && !_autoCloseArmed) {
     _autoCloseArmed = true;
     _autoClosePaused = false;
     _autoCloseWarned = false;
     _lastAutoCloseCricketMs = 0;
     _autoCloseStartedMs = now;
-    _authorizer.requestReconnectAdvertising();
     Serial.println(F("Auto-close armed."));
   }
 
-  if (authorized && _autoCloseArmed) {
+  if (connected && _autoCloseArmed) {
     _autoCloseArmed = false;
     _autoClosePaused = false;
     _autoCloseWarned = false;
@@ -474,7 +611,7 @@ void Router::maybeStartAutoClose(uint32_t now) {
     Serial.println(F("Auto-close cancelled."));
   }
 
-  _lastAuthorized = authorized;
+  _lastConnected = connected;
 }
 
 void Router::updateAutoCloseTimer(uint32_t now) {
@@ -485,15 +622,7 @@ void Router::updateAutoCloseTimer(uint32_t now) {
     return;
   }
 
-  if (!_actuator.isOpen()) {
-    _autoCloseArmed = false;
-    _autoClosePaused = false;
-    _autoCloseWarned = false;
-    _lastAutoCloseCricketMs = 0;
-    return;
-  }
-
-  if (_authorizer.isAuthorized()) {
+  if (_actuator.isClosedConfirmed(now) || _authorizer.isConnected()) {
     _autoCloseArmed = false;
     _autoClosePaused = false;
     _autoCloseWarned = false;
@@ -533,17 +662,17 @@ void Router::updateAutoCloseTimer(uint32_t now) {
 
   if (_autoCloseWarned
       && elapsedMs >= Config::AUTO_CLOSE_DELAY_MS + Config::AUTO_CLOSE_WARNING_TO_CLOSE_MS) {
-    _autoCloseArmed = false;
-    _autoClosePaused = false;
-    _autoCloseWarned = false;
-    _lastAutoCloseCricketMs = 0;
     Serial.println(F("AUTO_CLOSE"));
-    requestClose(now);
+    armPendingClose(now, F("auto-close timeout"), true, true);
   }
 }
 
 void Router::processIdleOpenWatchdog(uint32_t now) {
-  if (!isIdleOpenWatchdogEligible()) {
+  if (_moveSequenceActive) {
+    return;
+  }
+
+  if (!isIdleOpenWatchdogEligible(now)) {
     return;
   }
 
@@ -553,11 +682,11 @@ void Router::processIdleOpenWatchdog(uint32_t now) {
 
   Serial.println(F("WATCHDOG_CLOSE"));
   Serial.println(F("IDLE_OPEN_TIMEOUT_CLOSE"));
-  requestClose(now, false);
+  armPendingClose(now, F("idle-open watchdog"), false, true);
 }
 
-bool Router::isIdleOpenWatchdogEligible() const {
-  return _actuator.isOpen()
+bool Router::isIdleOpenWatchdogEligible(uint32_t now) {
+  return _actuator.isOpenConfirmed(now)
       && _state == State::IDLE
       && !_actuator.isMoving();
 }
@@ -574,22 +703,16 @@ void Router::touchIdleOpenTimer(uint32_t now, const __FlashStringHelper *reason)
 }
 
 void Router::observeExternalActivity(uint32_t now) {
-  const bool authorized = _authorizer.isAuthorized();
   const bool connected = _authorizer.isConnected();
 
-  if (authorized != _lastObservedAuthorized) {
-    touchIdleOpenTimer(now, authorized ? F("ble authorized") : F("ble lost"));
-    _lastObservedAuthorized = authorized;
-  }
-
   if (connected != _lastObservedConnected) {
-    touchIdleOpenTimer(now, connected ? F("ble reconnect") : F("ble disconnect"));
+    touchIdleOpenTimer(now, connected ? F("ble connect") : F("ble disconnect"));
     _lastObservedConnected = connected;
   }
 }
 
-void Router::syncAuthorizationSnapshot() {
-  _lastAuthorized = _authorizer.isAuthorized();
+void Router::syncConnectionSnapshot() {
+  _lastConnected = _authorizer.isConnected();
 }
 
 void Router::setShellPersisted(bool enabled) {
@@ -618,9 +741,7 @@ const __FlashStringHelper *Router::stateName(State state) const {
     case State::MOTOR_OPENING: return F("MOTOR_OPENING");
     case State::MOTOR_CLOSING: return F("MOTOR_CLOSING");
     case State::SHELL_MODE: return F("SHELL_MODE");
-    case State::PAIRING_MODE: return F("PAIRING_MODE");
     case State::OTA_MODE: return F("OTA_MODE");
-    case State::BUSY: return F("BUSY");
   }
   return F("UNKNOWN");
 }
@@ -633,12 +754,19 @@ void Router::logStatus(uint32_t now) {
   _lastStatusLogMs = now;
   Serial.print(F("state="));
   Serial.print(stateName(_state));
-  Serial.print(F(" authorized="));
-  Serial.print(_authorizer.isAuthorized() ? F("yes") : F("no"));
   Serial.print(F(" connected="));
   Serial.print(_authorizer.isConnected() ? F("yes") : F("no"));
-  Serial.print(F(" rssi="));
-  Serial.print(_authorizer.getRSSI());
   Serial.print(F(" lock="));
-  Serial.println(_actuator.isOpen() ? F("open") : F("closed"));
+  switch (_actuator.currentLimitPosition(now)) {
+    case Actuator::LimitPosition::OPEN:
+      Serial.println(F("open"));
+      break;
+    case Actuator::LimitPosition::CLOSED:
+      Serial.println(F("closed"));
+      break;
+    case Actuator::LimitPosition::SENSOR_ERROR:
+    default:
+      Serial.println(F("unknown"));
+      break;
+  }
 }

@@ -55,17 +55,21 @@ void Actuator::update(uint32_t now) {
   const uint32_t elapsed = now - _startedMs;
   updateMotorRamp(now);
 
-  if (elapsed >= Config::LIMIT_IGNORE_START_MS) {
-    if (_targetOpen) {
-      if (limitOpenedActive(now)) {
-        commitMove(true, F("OPEN limit"), elapsed);
-        return;
-      }
-    } else {
-      if (limitClosedActive(now)) {
-        commitMove(false, F("CLOSED limit"), elapsed);
-        return;
-      }
+  if (elapsed < Config::LIMIT_IGNORE_START_MS) {
+    _targetLimitTracking = false;
+  } else {
+    const bool targetLimitRawActive = _targetOpen
+        ? (digitalRead(kLimitOpenedPin) == LOW)
+        : (digitalRead(kLimitClosedPin) == LOW);
+
+    if (!targetLimitRawActive) {
+      _targetLimitTracking = false;
+    } else if (!_targetLimitTracking) {
+      _targetLimitTracking = true;
+      _targetLimitActiveSinceMs = now;
+    } else if (now - _targetLimitActiveSinceMs >= Config::LIMIT_DEBOUNCE_MS) {
+      commitMove(_targetOpen, _targetOpen ? F("OPEN limit") : F("CLOSED limit"), elapsed);
+      return;
     }
   }
 
@@ -82,8 +86,16 @@ bool Actuator::isMoving() const {
   return _busy;
 }
 
-bool Actuator::isOpen() const {
-  return _open;
+Actuator::LimitPosition Actuator::currentLimitPosition(uint32_t now) {
+  return readLimitPosition(now);
+}
+
+bool Actuator::isOpenConfirmed(uint32_t now) {
+  return readLimitPosition(now) == LimitPosition::OPEN;
+}
+
+bool Actuator::isClosedConfirmed(uint32_t now) {
+  return readLimitPosition(now) == LimitPosition::CLOSED;
 }
 
 void Actuator::restoreStateFromInputs(uint32_t now) {
@@ -134,16 +146,12 @@ bool Actuator::moveTo(bool openState, uint32_t now) {
   }
 
   logCurrentLimitState(F("Limit state before move"), now);
-  refreshStateBeforeMotorInteraction(now);
-  if (_open == openState) {
-    Serial.println(openState ? F("Already OPEN.") : F("Already CLOSED."));
-    return true;
-  }
-
   _busy = true;
   _moveStartedOpen = _open;
   _targetOpen = openState;
   _startedMs = now;
+  _targetLimitTracking = false;
+  _targetLimitActiveSinceMs = 0;
   resetDebounce();
 
   Serial.print(F("Motor start: "));
@@ -192,8 +200,8 @@ void Actuator::rollbackMove(const __FlashStringHelper *reason, uint32_t runtimeM
     Serial.println(detail);
   }
 
-  Serial.println(_open ? F("Lock state rollback: OPEN.") : F("Lock state rollback: CLOSED."));
-  Serial.println(_open ? F("OPEN") : F("CLOSE"));
+  Serial.print(F("Committed lock state unchanged: "));
+  Serial.println(_open ? F("OPEN.") : F("CLOSED."));
 }
 
 void Actuator::finishTimedOutMove(uint32_t runtimeMs) {
@@ -222,16 +230,6 @@ void Actuator::finishTimedOutMove(uint32_t runtimeMs) {
   }
 
   rollbackMove(F("TIMEOUT fallback"), runtimeMs, F("result unverified; restoring previous committed state"));
-}
-
-bool Actuator::limitOpenedActive(uint32_t now) {
-  updateStableLimitStates(now);
-  return _openLimit.stableLow;
-}
-
-bool Actuator::limitClosedActive(uint32_t now) {
-  updateStableLimitStates(now);
-  return _closedLimit.stableLow;
 }
 
 void Actuator::updateStableLimitStates(uint32_t now) {
@@ -333,29 +331,6 @@ void Actuator::pollLimitStateLogging(uint32_t now) {
   _lastOpenedLogged = opened;
   _lastLoggedPosition = position;
   logLimitState(F("Limit state"), closed, opened, position);
-}
-
-void Actuator::refreshStateBeforeMotorInteraction(uint32_t now) {
-  const LimitPosition position = readLimitPosition(now);
-  if (position == LimitPosition::OPEN) {
-    _open = true;
-    return;
-  }
-
-  if (position == LimitPosition::CLOSED) {
-    _open = false;
-    return;
-  }
-
-  Serial.println(F("SENSOR_ERROR"));
-  logCurrentLimitState(F("Limit state ambiguous"), now);
-  Serial.println(F("SENSOR_ERROR: limit switches ambiguous during motor interaction. Using flash fallback."));
-  if (restoreStateFromStorage(F("Motor state fallback"))) {
-    return;
-  }
-
-  _open = true;
-  Serial.println(F("Motor state fallback: OPEN (default)"));
 }
 
 void Actuator::updateMotorRamp(uint32_t now) {
